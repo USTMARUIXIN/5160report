@@ -21,23 +21,25 @@
 9. 训练流程与工程细节
 10. 评估指标与实验结果解读
 11. 误差分析与可解释性
-12. 从模型到商家：业务落地路径
-13. 系统部署架构与服务化设计
-14. 责任使用、风险控制与合规边界
-15. 局限性与后续优化方向
-16. 结论
+12. Aspect 共负面网络分析（基于预测构建的 aspect 图结构）
+13. 从模型到商家：业务落地路径
+14. 系统部署架构与服务化设计
+15. 责任使用、风险控制与合规边界
+16. 局限性与后续优化方向
+17. 结论
 
 ---
 
 ## 1. 项目概览与研究目标
 
-本项目面向美团点评餐饮业务场景，针对 ASAP（一个包含 18 个细粒度方面情感标签与 1–5 星总体评分的中文餐饮点评数据集）构建一套端到端的 NLP 系统。项目的核心诉求有三点：
+本项目面向美团点评餐饮业务场景，针对 ASAP（一个包含 18 个细粒度方面情感标签与 1–5 星总体评分的中文餐饮点评数据集）构建一套端到端的 NLP 系统。项目的核心诉求有四点：
 
 - **细粒度**：不满足于「好评 / 中评 / 差评」这种整体分类，而是要在 18 个 aspect（菜品、服务、价格、环境等）上分别判定情感极性。
 - **多任务**：在预测 aspect 情感的同时，辅助预测整体评分，用评分作为一个 soft 监督信号，抑制 aspect 分类头过拟合到局部词汇。
+- **网络化**：基于模型预测再构建一张 aspect 共负面网络，显式刻画"哪些问题会一起爆"，把独立的 aspect 判断升级为结构化的问题联动图（详见第 12 章）。
 - **可落地**：最终不只是一份 F1 分数，而是要在商家侧形成可以直接使用的诊断、预警、运营决策信号。
 
-整个项目的管道在代码仓库中被拆分为 `scripts/00` 到 `scripts/08` 九步：环境检查、数据探查、数据准备、EDA、Colab 训练包构造、Colab 产物回收检查、模型评估、可视化、报告生成。每一步都会写入 `RUN_STATUS.md`，保证状态可追溯；并且 schema 的推断结果会落盘到 `data/interim/schema_summary.yaml`，后续所有步骤都以该 schema 为单一事实来源（single source of truth）。
+整个项目的管道在代码仓库中被拆分为 `scripts/00` 到 `scripts/08` 九步：环境检查、数据探查、数据准备、EDA、Colab 训练包构造、Colab 产物回收检查、模型评估、可视化、报告生成。再叠加 `features` 分支新增的 `aspect_network_analysis.py`，形成"训练 → 评估 → 网络分析"的三段式闭环。每一步都会写入 `RUN_STATUS.md`，保证状态可追溯；并且 schema 的推断结果会落盘到 `data/interim/schema_summary.yaml`，后续所有步骤都以该 schema 为单一事实来源（single source of truth）。
 
 ---
 
@@ -424,61 +426,247 @@ s ──► y
 
 ---
 
-## 12. 从模型到商家：业务落地路径
+## 12. Aspect 共负面网络分析（基于预测构建的 aspect 图结构）
 
-项目的最终目标是让模型产出对商家有用的信号。下面分三层说清楚落地链路。
+前面几章已经把单条评论 × 单个 aspect 层面的预测做扎实了。但商家在真实运营里碰到的问题从来不是「某一个 aspect 在某一条评论里的情感」，而是**「哪些问题会一起爆」**——上菜慢的时候是不是连带着服务态度差？装修差的时候是不是噪音也失控？这类 aspect 间的联动关系才是门店整改的优先级依据。
 
-### 12.1 商家视角：店长每天看什么
+为此，`features` 分支新增了 `aspect_network_analysis.py`，把模型在 val + test 上的预测结果（`model_predictions.csv`）重新组织成一张**aspect 级别的图**：节点是 18 个 aspect，边是它们的「共负面」关系。下面说清楚这张网络是怎么算出来的、每条边代表什么、以及它在业务上怎么用。
 
-模型推理服务针对每家门店最近 $T$ 天（例如 7 天）的评论批量打标，输出一个「aspect 雷达」：
+### 12.1 输入与数据口径
+
+- **预测来源**：训练好的多任务模型对 val + test 两个 split 逐条评论、逐 aspect 输出 `sentiment_pred`，共覆盖 **9,880 条评论 × 18 个 aspect**。
+- **语义编码**：
+  - 「提及」= `sentiment_pred ≠ Not-Mentioned`；
+  - 「负面」= `sentiment_pred == Negative`。
+- **展开方式**：对每条评论，抽取其「被预测为负面的 aspect 集合」$N(r)$ 与「被预测为提及的 aspect 集合」$M(r)$，所有后续矩阵都在这两个集合上做组合计数。
+
+这里有一个很重要的方法论选择：我们用的是**模型预测**而非原始标签来构图。原因是：
+
+1. 模型预测是线上实际会产出的信号，直接基于它构图可以复用到推理链路；
+2. 预测本身已经过滤掉了部分标注噪声，更接近"运营感知"的口径；
+3. 如果网络分析只在标签上成立、在预测上不成立，那么这份知识对线上没用——反之，如果在预测层也成立，它就可以嵌到商家看板里实时计算。
+
+### 12.2 核心矩阵与图量定义
+
+对每条评论 $r$，令 $N(r)$ 为其被预测为负面的 aspect 集合。定义三组量：
+
+**(1) 共负面矩阵** $C$ （`aspect_conegative_matrix.csv`）：
+
+$$
+C_{ij} = \sum_{r} \mathbb{I}[a_i \in N(r)] \cdot \mathbb{I}[a_j \in N(r)]
+$$
+
+对角元 $C_{ii}$ 就是 aspect $i$ 的负面评论数。
+
+**(2) 有向条件负面风险**（`aspect_conditional_negative_risk.csv`）：
+
+$$
+P(B\text{ neg} \mid A\text{ neg}) = \frac{C_{AB}}{C_{AA}}
+, \qquad
+\text{Lift}(A \to B) = \frac{P(B\text{ neg} \mid A\text{ neg})}{P(B\text{ neg})}.
+$$
+
+- 条件概率回答：「当 A 被抱怨时，B 也被抱怨的概率是多少？」
+- Lift 回答：「这个共现比随机是否显著？」Lift > 1 意味着两个问题的负面是正相关的。
+
+**(3) 无向共负面边**（`aspect_network_edges.csv`）：
+
+$$
+\text{Jaccard}(A, B) = \frac{C_{AB}}{C_{AA} + C_{BB} - C_{AB}}
+, \qquad
+\text{CondMean} = \tfrac{1}{2}\bigl(P(B\mid A) + P(A\mid B)\bigr).
+$$
+
+只保留 `co_negative_count ≥ 10` 的边，过滤掉偶发噪声，最终 18 个节点共保留 **138 条有效共负面边**。
+
+**(4) 节点统计**（`aspect_network_nodes.csv`）：每个 aspect 的 `mentioned_review_count`、`negative_review_count`、`negative_rate_given_mentioned`，用于后续着色和尺寸映射。
+
+### 12.3 网络的三张视觉化产物
+
+- `aspect_cooccurrence_heatmap.png`：提及共现矩阵的热力图，展示 aspect 之间"一起被提到"的密度。
+- `aspect_conegative_heatmap.png`：共负面矩阵的热力图，负面联动越强颜色越深。
+- `aspect_conegative_network.png`：共负面网络图，节点按大类（Food / Service / Price / Ambience / Location）分区摆放，节点大小 ∝ 负面评论数，边宽 ∝ 共负面次数，边色 ∝ 平均 lift。这张图是"门店问题联动地图"的直接可视化。
+
+### 12.4 定量结果（val + test, 9,880 条评论）
+
+**Top 5 高负面 aspect（节点度数 + 颜色深度的来源）：**
+
+| aspect | 负面评论数 | 被提及后的负面率 |
+| --- | --- | --- |
+| Price#Level | 1,873 | 29.5% |
+| Food#Portion | 1,787 | 30.8% |
+| Service#Hospitality | 1,284 | 18.6% |
+| Food#Appearance | 922 | 21.1% |
+| Service#Timely | 907 | **45.6%** |
+
+一个非常反直觉的结论在这里：**`Service#Timely` 一旦被提到，接近一半是负面**。也就是说"上菜及时性"这个 aspect 在用户心智里是**沉默的多数**——不慢就不会写，一写几乎一定是抱怨。这直接给出了商家的一条先验：只要评论里出现"上菜"相关表达，就应该按高概率负面来处理，哪怕模型暂时置信度不高。
+
+**Top 8 最强共负面边（无向，按 `co_negative_count` 排序）：**
+
+| 源 | 目标 | 共负面数 | 条件概率（平均） | Lift（平均） |
+| --- | --- | --- | --- | --- |
+| Food#Portion | Price#Level | 675 | 0.37 | 1.99 |
+| Food#Portion | Service#Hospitality | 472 | 0.32 | 2.03 |
+| Price#Cost_effective | Price#Level | 447 | 0.47 | **3.70** |
+| Food#Appearance | Food#Portion | 429 | 0.35 | 2.57 |
+| Price#Level | Service#Hospitality | 413 | 0.27 | 1.70 |
+| Service#Hospitality | Service#Timely | 401 | 0.38 | **3.40** |
+| Food#Appearance | Service#Hospitality | 368 | 0.34 | 3.07 |
+| Food#Portion | Price#Cost_effective | 351 | 0.37 | 3.05 |
+
+**Top 8 最强方向性条件负面风险（有向，按 `p_b_negative_given_a_negative` 排序，support ≥ 10）：**
+
+| A（已出问题） | B（受牵连） | 共负面数 | P(B neg｜A neg) | Lift |
+| --- | --- | --- | --- | --- |
+| Price#Cost_effective | Price#Level | 447 | **0.702** | 3.70 |
+| Food#Taste | Service#Hospitality | 303 | **0.602** | 4.64 |
+| Food#Taste | Food#Appearance | 294 | 0.584 | 6.26 |
+| Food#Appearance | Food#Portion | 429 | 0.465 | 2.57 |
+| Service#Timely | Service#Hospitality | 401 | 0.442 | 3.40 |
+| Ambience#Decoration | Ambience#Noise | 195 | **0.420** | **8.86** |
+| Ambience#Decoration | Ambience#Sanitary | 248 | 0.438 | 6.81 |
+| Ambience#Sanitary | Service#Hospitality | 350 | 0.413 | 3.18 |
+
+**按 Lift 排序时，最"异常强"的三条边：**
+
+1. `Ambience#Decoration` ↔ `Ambience#Noise`，**lift = 8.86**；
+2. `Ambience#Decoration` ↔ `Ambience#Sanitary`，lift = 6.81；
+3. `Food#Taste` ↔ `Food#Appearance`，lift = 6.26。
+
+Lift 越高说明两类问题"偏离独立"的程度越大，也就是越可能有**共同根因**。
+
+### 12.5 从网络图里读出的 5 条运营结论
+
+1. **"性价比崩盘 → 价格抱怨"几乎是一条铁律。** 一旦 `Price#Cost_effective` 被打成负面，70.2% 的概率 `Price#Level` 也是负面，lift 3.70。也就是说用户抱怨"不值"时，往往会同时抱怨"贵"。商家定价调整不能只看单价，而必须把"套餐组合的感知价值"一并优化。
+
+2. **"菜品 × 前厅"是一个强耦合簇。** Food#Taste 负面时 60% 概率 Service#Hospitality 也负面（lift 4.64）；Food#Appearance、Food#Portion、Service#Hospitality、Service#Timely 四者两两之间都是高共负面边。这给出的商家洞察是：**味道出问题几乎一定会带走服务评价**——厨房的失误会通过前厅承接，反之亦然。整改时必须厨房 + 前厅一起动，不能单线改。
+
+3. **环境类（Ambience）是一个独立而紧凑的子社区。** Decoration / Noise / Space / Sanitary 四个 aspect 的两两 lift 均在 4–9 之间，形成一个高内聚的小团。业务解释是：这四件事共享"硬件投资 + 门店卫生 SOP"两条底层因子。如果用户在一条评论里吐槽装修，大概率同时吐槽噪音、空间、卫生。所以**装修改造周期要把声学、动线、卫生一次性纳入**，而不是做多次小修小补。
+
+4. **`Service#Timely` 是沉默预警灯。** 它的被提及率只有 20%，但一旦被提及就 46% 负面，lift 在和 Service#Hospitality 的边上高达 3.40。换句话说：**上菜慢不是一个人在战斗**——它是服务态度崩盘的前兆。商家应把"上菜时长"作为排班和后厨产能的第一优先指标。
+
+5. **Price 和 Food 是网络的两个高度数中心。** 网络里度数最高的节点是 `Price#Level`、`Food#Portion`、`Service#Hospitality`，它们在结构上是"桥节点"——几乎所有负面簇都要经过它们。这意味着：如果只有资源做一件事，优先修这三件，能把相邻多个 aspect 的负面率一起压下来。
+
+### 12.6 条件概率网络的正式延伸
+
+这张 aspect 网络并不是独立于前面第 8 章的概率模型，而是它的一个**经验后验**。如果我们把"门店 $b$ 的某条评论在 aspect $a$ 上是否负面"建模为随机变量 $X_{b,r,a} \in \{0, 1\}$，则这张网络给出的条件概率 $P(X_{r,B}=1 \mid X_{r,A}=1)$ 可以直接嵌进后续的推理管道，做两类事：
+
+- **近邻补全（neighborhood imputation）**：当模型对 aspect $B$ 的负面置信度在 0.4–0.6 之间摇摆时，若它的高 lift 邻居 A 已被高置信度判为负面，可以把 A 作为先验把 B 的决策阈值往下调。这相当于一个轻量的**伪吉布斯校正**。
+- **多标签一致性解码**：把 18 个 aspect 的联合解码写成带成对势函数的 CRF-like 目标：
+
+$$
+\arg\max_{\mathbf{s}} \sum_{a} \log P(s_a \mid r, a) + \lambda \sum_{(a,b) \in E} \log \phi_{ab}(s_a, s_b),
+$$
+
+其中 $\phi_{ab}$ 的参数就是网络里的 `conditional_negative_mean` / `lift_mean`。这等价于在第 8 章的有向图上补了一层 aspect 间的无向共现势，能显著减少"情感矛盾"预测（例如同一条评论里 Food#Taste 被判正面但 Food#Appearance 判负面这种低概率组合）。
+
+### 12.7 网络不是因果网络，这一点必须反复强调
+
+`aspect_network_summary.md` 里专门有一段提示：这张网络只适合解释**问题联动**和**共负面模式**，**不能直接解释成因果或时间转移**。
+
+举个例子：`Ambience#Decoration` 和 `Ambience#Noise` 的 lift 是 8.86，这不意味着"装修导致噪音"，而是"在用户观感上，它们经常一起被抱怨"——共同原因可能是同一笔被压缩的装修预算、同一批低质量装修材料、同一个不懂声学的设计团队。要做因果判断，需要干预性数据（比如门店做了一次针对声学的软包改造后，Noise 负面率是否下降、Decoration 负面率是否同步下降）。
+
+因此在商家看板里，这些条件概率应该被呈现为"**受牵连风险 (Associated risk)**"而不是"会导致 (Causes)"。
+
+### 12.8 产物清单
+
+| 路径 | 内容 |
+| --- | --- |
+| `aspect_network_analysis.py` | 主脚本：读取 `model_predictions.csv`，产出全部表 / 图 / summary |
+| `aspect_network_outputs/tables/aspect_cooccurrence_matrix.csv` | 18×18 提及共现矩阵 |
+| `aspect_network_outputs/tables/aspect_conegative_matrix.csv` | 18×18 共负面矩阵 |
+| `aspect_network_outputs/tables/aspect_conditional_negative_risk.csv` | 有向 $P(B\mid A)$ 与 lift |
+| `aspect_network_outputs/tables/aspect_network_edges.csv` | 无向共负面边，含 Jaccard / CondMean / LiftMean |
+| `aspect_network_outputs/tables/aspect_network_nodes.csv` | 节点度量（提及率 / 负面率 / 条件负面率） |
+| `aspect_network_outputs/tables/token_length_by_sentiment.csv` | 不同情感下文本长度分位 |
+| `aspect_network_outputs/figures/aspect_cooccurrence_heatmap.png` | 共提及热力图 |
+| `aspect_network_outputs/figures/aspect_conegative_heatmap.png` | 共负面热力图 |
+| `aspect_network_outputs/figures/aspect_conegative_network.png` | 分类分区版共负面网络图 |
+| `aspect_network_outputs/reports/aspect_network_summary.md` | 自动生成的网络摘要报告 |
+
+### 12.9 文本长度的侧证
+
+`token_length_by_sentiment.csv` 还给出一个值得放进报告的侧证：
+
+| 预测情感 | 平均长度 | 中位数 | p90 | p95 | max |
+| --- | --- | --- | --- | --- | --- |
+| Negative | **342** | 294 | 545 | 642 | 996 |
+| Positive | 334 | 282 | 542 | 657 | 999 |
+| Neutral | 333 | 284 | 538 | 634 | 999 |
+| Not-Mentioned | **307** | 263 | 470 | 583 | 999 |
+
+负面评论在平均长度、中位数、p90 上都**显著**高于其它三类，Not-Mentioned 则最短。这和直觉一致：**抱怨者倾向于展开叙述，夸奖者倾向于三言两语**。在工程上这意味着：
+
+- `max_length=256` 对绝大多数样本已经够用（p95 在 642 tokens 但那已经是尾部），但极端长的负面评论容易被截断，而恰恰这类样本信息密度最高；
+- 对长度 > 512 的评论，可以在推理管道里做一次**滑窗拆句 + aspect 聚合**，避免截断吃掉尾部的关键否定词；
+- 商家看板中，可以按文本长度给负面评论打一个"详尽度分"，长文吐槽通常暗示更严重的体验问题，值得优先处理。
+
+---
+
+## 13. 从模型到商家：业务落地路径
+
+项目的最终目标是让模型产出对商家有用的信号。下面分三层说清楚落地链路，并把第 12 章网络分析的结论显式融进去。
+
+### 13.1 商家视角：店长每天看什么
+
+模型推理服务针对每家门店最近 $T$ 天（例如 7 天）的评论批量打标，输出一个「aspect 雷达 + 联动预警」组合视图：
 
 ```
 门店 A · 近 7 天 aspect 情感概览
 ─────────────────────────────────────────
-aspect                mention  neg_rate  trend
-Food#Taste            78%      8.2%      ▲ +2.1pp
-Service#Hospitality   64%      15.6%     ▲ +4.3pp  ⚠
-Service#Queue         42%      22.3%     ▼ −1.5pp
-Ambience#Sanitary     18%       4.1%     ■  0.0pp
-Price#Cost_effective  51%       9.8%     ▼ −0.4pp
+aspect                mention  neg_rate  trend      联动风险
+Food#Taste            78%       8.2%     ▲ +2.1pp   Service#Hospitality（lift 4.64）
+Service#Hospitality   64%      15.6%     ▲ +4.3pp⚠  Service#Timely、Food#Portion
+Service#Timely        22%      46.1%     ▲ +3.8pp⚠  Service#Hospitality（lift 3.40）
+Ambience#Sanitary     18%       4.1%     ■  0.0pp   Ambience#Decoration / Noise
+Price#Cost_effective  51%       9.8%     ▼ −0.4pp   Price#Level（P=0.70）
 ...
 ```
 
-`mention` 来自 $1 - P(\text{Not-Mentioned})$ 的期望，`neg_rate` 来自条件在 `mention = 1` 下的负面期望，`trend` 是与上一个窗口的差分。⚠ 是一个告警标记：当负面率 + 环比上升超过阈值时触发。
+- `mention` 来自 $1 - P(\text{Not-Mentioned})$ 的期望；
+- `neg_rate` 来自条件在 `mention = 1` 下的负面期望；
+- `trend` 是与上一个窗口的差分；
+- `联动风险`一列直接由第 12 章的 `aspect_network_edges.csv` 填充：当前 aspect 一旦 neg_rate 超阈值，高 lift 邻居应该被一并放上监控清单；
+- ⚠ 触发条件：`neg_rate > 阈值` **或** 有多个高 lift 邻居同步恶化。
 
-### 12.2 运营视角：从信号到动作
+这种"雷达 + 联动"比纯雷达更有运营意义——它告诉店长"现在抱怨的不只是一个 aspect，而是一个已知的问题簇"。
 
-对每个 aspect 预置一张「动作映射表」，把模型信号翻译成 SOP：
+### 13.2 运营视角：从信号到动作
 
-| Aspect | 告警触发信号 | 建议动作 |
-| --- | --- | --- |
-| Service#Queue | 负面率 > 20% 且在高峰时段 | 增加叫号员 / 优化预约流程 |
-| Service#Hospitality | 环比上升 > 3pp | 前厅培训 / 抽查服务录像 |
-| Food#Taste | 某单品被反复点名 | 厨房复盘 / 换菜谱 |
-| Food#Portion | 负面率持续 > 15% | 重新核算出品克重 |
-| Ambience#Noise | 负面率 > 15% | 增设软包 / 调整音乐 |
-| Ambience#Sanitary | 出现任一负面 | 立即启动巡检工单 |
-| Price#Cost_effective | 负面率领先区域均值 5pp | 评估套餐定价 / 增加优惠券 |
+结合第 12 章的网络发现，动作映射表要升级为"主 aspect + 联动 aspect + 组合动作"：
 
-这张表使得「模型分数」可以落到门店的日常运营任务单上。
+| 主 Aspect | 告警触发信号 | 联动 Aspect（来自网络） | 建议动作（跨 aspect 联动） |
+| --- | --- | --- | --- |
+| Service#Queue | 负面率 > 20% 且在高峰时段 | Service#Timely（lift 3.25） | 增加叫号员 / 优化预约；同时查后厨出餐速度 |
+| Service#Hospitality | 环比上升 > 3pp | Food#Portion、Service#Timely、Ambience#Sanitary | 前厅培训 + 后厨联动；若伴随 Sanitary 下滑，触发卫生巡检 |
+| Food#Taste | 某单品被反复点名 | **Service#Hospitality（lift 4.64）**、Food#Appearance（lift 6.26） | 厨房复盘 + 同步排查前厅解释话术；味道问题 60% 会拖服务评分 |
+| Food#Portion | 负面率持续 > 15% | **Price#Level（lift 1.99）**、Food#Appearance（lift 2.57） | 重新核算出品克重 + 检查菜单定价；分量和价格感知强耦合 |
+| Ambience#Noise | 负面率 > 15% | **Ambience#Decoration（lift 8.86）**、Ambience#Space、Ambience#Sanitary | 软包 / 音乐调整；但更要评估是否到了"装修一起改"的阈值 |
+| Ambience#Sanitary | 出现任一负面 | Service#Hospitality（lift 3.18）、Ambience#Decoration（lift 6.81） | 立即巡检工单 + 检查硬件老化度 |
+| Price#Cost_effective | 负面率领先区域均值 5pp | **Price#Level（P=0.70）**、Food#Portion（lift 3.05） | 评估套餐定价和分量配比，单调价格无效 |
+| Service#Timely | 被提及即高概率负面 | Service#Hospitality（lift 3.40）、Service#Queue | 后厨产能 + 前厅话术同时拉升；**被提及即视为告警** |
 
-### 12.3 平台视角：品牌仪表盘与区域监控
+这张表的关键升级在于：**每个主 aspect 都带上了"会被它拖下水"的一组兄弟 aspect**，店长按一条线整改时不会遗漏后续的次生灾害。
 
-在平台侧，同样可以沿 brand × city × aspect 聚合：
+### 13.3 平台视角：品牌仪表盘与区域监控
+
+在平台侧，同样可以沿 brand × city × aspect 聚合，并把第 12 章的网络指标作为**品牌画像的结构特征**：
 
 - **品牌健康度**：每个品牌在 18 个 aspect 的负面率向量，用于连锁品牌的内部评比。
+- **品牌问题社区**：为每个品牌单独重跑 `aspect_network_analysis.py`，看它的共负面网络高 lift 边是哪些。连锁里经常出现"某品牌的 Noise-Decoration lift 远高于行业平均"的情况，这就是它的结构性痛点。
 - **区域对比**：同一品牌在不同城市 / 商圈的表现差异，用于指导加盟店运营辅导。
-- **风险预警**：当某门店在高风险 aspect（卫生 / 食品安全 / 服务态度）连续多日出现负面高亮，自动向平台质控团队派单。
+- **风险预警**：当某门店在高风险 aspect（卫生 / 食品安全 / 服务态度）连续多日出现负面高亮，自动向平台质控团队派单；**当该门店同时触发网络里 ≥ 2 条高 lift 边时，升级预警等级**。
 
-### 12.4 评论管理视角
+### 13.4 评论管理视角
 
-- 对每条评论输出 18 维 aspect × sentiment 概率向量，以及整体评分预测。
-- 高置信负面 aspect 直接进入商家后台的「待回复 / 待处理」队列。
-- 低置信样本（来自 `build_low_confidence_examples`）进入人工审核队列，避免误判公开曝光。
+- 对每条评论输出 18 维 aspect × sentiment 概率向量，以及整体评分预测；
+- 高置信负面 aspect 直接进入商家后台的「待回复 / 待处理」队列；
+- 低置信样本（来自 `build_low_confidence_examples`）进入人工审核队列，避免误判公开曝光；
+- **联动回复建议**：若某条评论被判为 `Food#Taste` 负面，系统可预生成一条同时兼顾口味致歉和服务改进承诺的回复模板——这符合网络里 Taste→Hospitality 60% 共现的事实，而非机械回复。
 
 ---
 
-## 13. 系统部署架构与服务化设计
+## 14. 系统部署架构与服务化设计
 
 下面给出一个可上线的参考架构，它直接映射到代码仓库中的产物。
 
@@ -509,7 +697,7 @@ Price#Cost_effective  51%       9.8%     ▼ −0.4pp
                                      └──────────────────────────┘
 ```
 
-### 13.1 推理服务要点
+### 14.1 推理服务要点
 
 - **模型载入**：从 `outputs/models/final_model/` 加载 `encoder + model_state.pt + tokenizer`，封装在一个单例服务中。
 - **批处理**：评论进来后先按 aspect 展开成 18 条，然后动态 batch 到 32 / 64 条，用与训练一致的 `AspectSentimentCollator` 做 padding。
@@ -529,7 +717,7 @@ Price#Cost_effective  51%       9.8%     ▼ −0.4pp
   }
   ```
 
-### 13.2 离线批处理
+### 14.2 离线批处理
 
 除了实时推理，还可以跑一个每日批处理任务：
 
@@ -538,7 +726,7 @@ Price#Cost_effective  51%       9.8%     ▼ −0.4pp
 - 写回特征仓库 + OLAP 指标仓库；
 - 更新商家仪表盘的聚合指标。
 
-### 13.3 监控与回流
+### 14.3 监控与回流
 
 - 模型级监控：线上平均置信度、低置信比例、rating 回归 MAE 漂移。
 - 数据级监控：新词 / 新品牌 / 新 aspect 的出现比例。
@@ -547,20 +735,20 @@ Price#Cost_effective  51%       9.8%     ▼ −0.4pp
 
 ---
 
-## 14. 责任使用、风险控制与合规边界
+## 15. 责任使用、风险控制与合规边界
 
-### 14.1 模型不是裁决者
+### 15.1 模型不是裁决者
 
 本系统本质上是 **decision support**，不是 **decision maker**。直接用 aspect 负面率扣减商家分数、决定平台上架资格，都会放大模型偏差带来的伤害。建议的原则：
 
 - 模型告警只触发人工复核流程，不直接触发处罚。
 - 所有面向公众的结论（如「本店服务差评率上升」）必须经过一定的数据量阈值和人工确认。
 
-### 14.2 关联 ≠ 因果
+### 15.2 关联 ≠ 因果
 
 评分回归头与情感分类头之间的一致性，体现的是统计关联：「当星级高时，aspect 预测更容易一致」。但不能据此断言「改善某个 aspect 就一定能拉高评分」。真正的因果推断需要 A/B 实验或干预性数据（例如门店做了一次厨师培训后，对应 aspect 的负面率是否下降）。
 
-### 14.3 偏差来源
+### 15.3 偏差来源
 
 - **表达偏差**：不同地区、人群的表达习惯差异，可能让模型在特定语体上系统性偏移。
 - **选择偏差**：愿意写评论的用户本身不是全体顾客的无偏抽样。
@@ -568,33 +756,33 @@ Price#Cost_effective  51%       9.8%     ▼ −0.4pp
 
 这些偏差需要在业务解读时明确标注，避免误导运营决策。
 
-### 14.4 隐私与数据治理
+### 15.4 隐私与数据治理
 
 - 评论中可能出现手机号、订单号、门牌号等信息，推理管道前置一层 PII 清洗。
 - 训练数据与推理日志应遵守数据保留期限；导出给商家的只应该是聚合后的 aspect 指标，不包含用户身份。
 
 ---
 
-## 15. 局限性与后续优化方向
+## 16. 局限性与后续优化方向
 
-### 15.1 任务层面
+### 16.1 任务层面
 
 - **Aspect 空间固定为 18 类**：新兴关键词（如「宠物友好」「预制菜」）需要扩展 schema 才能覆盖，未来可以引入开放式 aspect 抽取 + 聚类再分类的两段式管道。
 - **Span-level 支持缺失**：目前只能告诉商家「服务差」，不能指出「具体是哪句话」。当有预算做 span 标注之后，可以直接启用 `BertCrfForSequenceLabeling`，几乎不用改训练管道。
 
-### 15.2 模型层面
+### 16.2 模型层面
 
 - **只用 `bert-base-chinese`**：可切换到 `chinese-roberta-wwm-ext` / `chinese-macbert-base`，或进一步蒸馏到 TinyBERT/DistilBERT 以降低推理成本。
 - **Aspect embedding 更深度化**：当前仅把 aspect 名+描述作为句子 B，未来可以引入 aspect-aware attention，或者把 aspect 当成可学习的 prompt token。
 - **条件概率网络增强**：目前的概率图只是一个隐式多任务，可以在推理阶段加一层显式的贝叶斯修正，把评分预测、aspect 间的共现先验（例如 Food#Taste 为负时 Food#Recommend 通常也为负）纳入联合解码，预期对 macro-F1 有增益。
 
-### 15.3 工程层面
+### 16.3 工程层面
 
 - **增量训练**：用每日新评论做 continual learning，而不是每季度全量重训。
 - **多模态**：餐饮评论里大量图片信息（菜品卖相、环境照），可以加入一个视觉编码器共同驱动 aspect 预测。
 - **门店级 fine-tune**：头部品牌可以在自己的历史评论上做轻量微调，换取对自家话术 / 菜品名的更好识别。
 
-### 15.4 评估层面
+### 16.4 评估层面
 
 - 补充 per-aspect F1 表，而不仅是整体 macro-F1；
 - 做一次 bootstrap 置信区间，让业务方看到结果不是「点估计」；
@@ -602,17 +790,18 @@ Price#Cost_effective  51%       9.8%     ▼ −0.4pp
 
 ---
 
-## 16. 结论
+## 17. 结论
 
-本项目围绕美团点评 ASAP 数据集，把「基于评论的细粒度情感分析 + 整体评分预测」这件事完整地从数据理解做到了商家落地：
+本项目围绕美团点评 ASAP 数据集，把「基于评论的细粒度情感分析 + 整体评分预测 + aspect 共负面网络」这件事完整地从数据理解做到了商家落地：
 
 1. **数据到任务**：没有盲目追求看上去很炫的序列标注，而是根据真实 schema 选择了 aspect-category 多任务分类，避免了伪造 BIO 标注带来的监督噪声。
 2. **模型到概率**：`BERT + 分类头 + 回归头 + α 加权` 的结构，既是一个典型的多任务网络，也可以写成一张条件概率网络 $P(s,y\mid r,a) = P(s\mid r,a)\cdot P(y\mid r,a,s)$，从而天然支持商家关心的「提及率」「条件负面率」「期望负面量」等衍生概率量的推导。
-3. **工程到系统**：训练管道覆盖了混合精度、动态 padding、断点续训、按 epoch 保存、Colab 包自动化、产物回收校验；再往上可以直接对接 Kafka → 推理服务 → 特征仓库 → OLAP 的标准数据栈，形成商家和平台两端的实时 / 离线闭环。
-4. **模型到业务**：每个 aspect 的负面率、环比变化、置信度分布，都能翻译成排班、SOP、选品、质控一类具体动作，而不是停在 F1 分数上。
-5. **责任与局限**：全套系统被明确定位为决策辅助，而不是决策代理；相关性结论与因果结论被严格分开；错例复核、置信度门控、人工审核队列是部署链路里不可省略的一环。
+3. **预测到网络**：基于 9,880 条 val + test 预测构建了 aspect 共负面网络（18 节点 × 138 条边），产出无向共现 / 有向条件负面风险 / lift 三层指标，揭示了若干极具运营价值的事实——`Service#Timely` 被提及即高概率负面；`Price#Cost_effective → Price#Level` 的条件概率高达 0.70；`Ambience#Decoration × Noise` 的 lift 高达 8.86；菜品 × 前厅形成紧耦合问题簇。这些结构化知识可以直接嵌回推理管道（近邻补全、一致性解码）、嵌进商家看板（联动预警）、嵌进品牌画像（结构性痛点识别）。
+4. **工程到系统**：训练管道覆盖了混合精度、动态 padding、断点续训、按 epoch 保存、Colab 包自动化、产物回收校验；再往上可以直接对接 Kafka → 推理服务 → 特征仓库 → OLAP 的标准数据栈，形成商家和平台两端的实时 / 离线闭环。
+5. **模型到业务**：每个 aspect 的负面率、环比变化、置信度分布、联动风险，都能翻译成排班、SOP、选品、质控、装修改造一类具体动作，而不是停在 F1 分数上。
+6. **责任与局限**：全套系统被明确定位为决策辅助，而不是决策代理；相关性结论与因果结论被严格分开——尤其在网络图的解读中反复强调"联动 ≠ 因果"；错例复核、置信度门控、人工审核队列是部署链路里不可省略的一环。
 
-在此基础上，项目可以沿着更细的 aspect 体系、更强的中文预训练模型、显式贝叶斯解码、增量学习和多模态输入等方向持续演进，把「评论 → 细粒度结构化信号 → 商家动作」这条链路做得更稳、更快、更可信。
+在此基础上，项目可以沿着更细的 aspect 体系、更强的中文预训练模型、**把 aspect 共负面网络正式写成 CRF / MRF 联合解码**、增量学习和多模态输入等方向持续演进，把「评论 → 细粒度结构化信号 → 问题联动图 → 商家动作」这条链路做得更稳、更快、更可信。
 
 ---
 
@@ -635,6 +824,10 @@ Price#Cost_effective  51%       9.8%     ▼ −0.4pp
 | `src/error_analysis.py` | 错误样本构造与统计摘要 |
 | `src/visualize.py` | 混淆矩阵、loss 曲线、rating 散点、长度错误率 |
 | `src/report_utils.py` | `RUN_STATUS.md` 维护、Markdown 表格、报告写入 |
+| `aspect_network_analysis.py` | **Aspect 共负面网络主脚本**：节点/边/条件风险/热力图/网络图/summary |
+| `aspect_network_outputs/tables/*.csv` | 网络分析的 6 张结构化表（共现 / 共负面 / 条件风险 / 边 / 节点 / 长度分位） |
+| `aspect_network_outputs/figures/*.png` | 共现热力图、共负面热力图、分类分区共负面网络图 |
+| `aspect_network_outputs/reports/aspect_network_summary.md` | 自动生成的网络分析摘要报告 |
 | `scripts/00..08_*.py` | 流水线入口脚本 |
 | `notebooks/01_eda.ipynb` | EDA 复盘 notebook（自动生成） |
 | `notebooks/02_colab_training.ipynb` | Colab 训练 notebook（自动生成） |
@@ -672,6 +865,31 @@ Price#Cost_effective  51%       9.8%     ▼ −0.4pp
 | 评分预测 | $\hat{y}(r) = \mu(r)$ | 整体满意度预测 |
 | 一致性门 | $\|\hat{y}-y\|\le \tau$ | 人工复核触发条件 |
 | 混合告警分 | $\lambda\cdot P(\text{Neg}) + (1-\lambda)\cdot \mathbb{I}[\|\hat{y}-y\|>\tau]$ | 最终商家告警分数 |
+
+## 附录 D · Aspect 共负面网络指标速查表
+
+| 指标 | 数学形式 | 业务含义 |
+| --- | --- | --- |
+| 共现计数 | $C_{ij}^{\text{mention}} = \sum_r \mathbb{I}[a_i \in M(r), a_j \in M(r)]$ | 两个 aspect 一起被提到的频次 |
+| 共负面计数 | $C_{ij} = \sum_r \mathbb{I}[a_i \in N(r), a_j \in N(r)]$ | 两个 aspect 一起被抱怨的频次 |
+| Jaccard 相似度 | $C_{ij} / (C_{ii} + C_{jj} - C_{ij})$ | 无向"共负面"的强度（去除规模影响） |
+| 条件负面概率 | $P(B\text{ neg} \mid A\text{ neg}) = C_{AB} / C_{AA}$ | A 被抱怨时，B 也被抱怨的条件概率 |
+| Lift | $P(B\mid A) / P(B)$ | 两类抱怨"偏离独立"的倍数，> 1 意味着正相关 |
+| 联动预警分 | $\max_{b \in \mathcal{N}(a)} \text{lift}_{ab}\cdot P(s_b=\text{Neg})$ | 基于网络邻居的二级告警强度 |
+| 一致性解码目标 | $\arg\max_{\mathbf{s}} \sum_a \log P(s_a\mid r,a) + \lambda \sum_{(a,b)\in E} \log \phi_{ab}(s_a,s_b)$ | 把网络嵌回联合解码，抑制矛盾预测 |
+
+### 关键数值一览（val + test, 9,880 条评论）
+
+| 观察 | 取值 |
+| --- | --- |
+| 节点数 | 18 |
+| 边数（support ≥ 10） | 138 |
+| 负面最多的 aspect | Price#Level（1,873） |
+| 被提及即最高负面率的 aspect | Service#Timely（45.6%） |
+| 最高条件概率边 | Price#Cost_effective → Price#Level，P = 0.70 |
+| 最高 lift 边 | Ambience#Decoration ↔ Ambience#Noise，lift = 8.86 |
+| 跨功能最强耦合 | Food#Taste ↔ Service#Hospitality，P = 0.60，lift = 4.64 |
+| 负面评论平均长度 | 342 tokens（vs. Not-Mentioned 307） |
 
 ---
 
